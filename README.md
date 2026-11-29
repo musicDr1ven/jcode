@@ -131,4 +131,5 @@ cd ~/Working/dev_tools/jcode
 JCODE_INSTALL_DIR="$(mktemp -d)" scripts/install_release.sh
 
 scripts/build_linux_compat.sh
+cp ~/Working/dev_tools/jcode/dist/jcode-linux-x86_64 ~/Working/flowbot-station/child-apps/rx-office-assistant/jcode-bin/jcode-linux-x86_64.bin
 ```

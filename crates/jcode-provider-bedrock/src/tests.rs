@@ -762,6 +762,93 @@ fn known_no_tool_models_do_not_advertise_tools() {
     assert!(BedrockProvider::model_info("us.anthropic.claude-sonnet-4-6").supports_tools);
 }
 
+#[cfg(feature = "aws-sdk")]
+#[test]
+fn parallel_tool_results_reach_bedrock_in_one_user_message() {
+    // jcode stores each parallel call's result as its own user message;
+    // Converse rejected the second one ("Expected toolResult blocks at
+    // messages.3.content for the following Ids").
+    let history: Vec<JMessage> = serde_json::from_value(serde_json::json!([
+        {"role": "user", "content": [{"type": "text", "text": "read the schedule"}]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "tool_a", "name": "mcp", "input": {"action": "list"}},
+            {"type": "tool_use", "id": "tool_b", "name": "bash", "input": {"command": "ls"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool_a", "content": "ehr"}]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "a reminder"},
+            {"type": "tool_result", "tool_use_id": "tool_b", "content": "files"}
+        ]}
+    ]))
+    .unwrap();
+
+    let messages = BedrockProvider::to_bedrock_messages(&history, true).unwrap();
+
+    assert_eq!(messages.len(), 3);
+    let roles: Vec<_> = messages.iter().map(|m| m.role().clone()).collect();
+    assert_eq!(
+        roles,
+        [
+            ConversationRole::User,
+            ConversationRole::Assistant,
+            ConversationRole::User
+        ]
+    );
+    let results = messages[2].content();
+    let ids: Vec<_> = results
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.tool_use_id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["tool_a", "tool_b"]);
+    // tool results lead; the text follows them
+    assert!(matches!(results[0], ContentBlock::ToolResult(_)));
+    assert!(matches!(results[1], ContentBlock::ToolResult(_)));
+    assert!(matches!(results[2], ContentBlock::Text(_)));
+}
+
+#[test]
+fn every_claude_5_model_calls_tools() {
+    // Sonnet 5.5 used to fall through to the no-tools default: Bedrock got
+    // no tool definitions and the model wrote its tool calls as plain text.
+    for model in [
+        "anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-sonnet-5-5-v1:0",
+        "global.anthropic.claude-sonnet-5-5",
+        "anthropic.claude-sonnet-5",
+        "anthropic.claude-haiku-5-5",
+        "us.anthropic.claude-haiku-5-5-v1:0",
+        "anthropic.claude-opus-5",
+        "anthropic.claude-fable-5-2",
+    ] {
+        let info = BedrockProvider::model_info(model);
+        assert!(info.supports_tools, "{model} should call tools");
+        assert!(info.supports_vision, "{model} should take images");
+        assert_eq!(info.context_tokens, 1_000_000, "{model} context");
+        assert_eq!(info.max_output_tokens, 128_000, "{model} output");
+    }
+    assert!(BedrockProvider::model_info("anthropic.claude-sonnet-5-5").supports_reasoning);
+    // a later Claude calls tools without a jcode release
+    assert!(BedrockProvider::model_info("anthropic.claude-sonnet-6").supports_tools);
+}
+
+#[test]
+fn haiku_4_5_calls_tools_with_its_own_limits() {
+    let info = BedrockProvider::model_info("us.anthropic.claude-haiku-4-5-20251001-v1:0");
+    assert!(info.supports_tools && info.supports_vision);
+    assert_eq!(info.context_tokens, 200_000);
+    assert_eq!(info.max_output_tokens, 64_000);
+}
+
+#[test]
+fn unknown_non_claude_models_still_default_to_no_tools() {
+    assert!(!BedrockProvider::model_info("acme.some-new-model-v1:0").supports_tools);
+    assert!(!BedrockProvider::model_info("anthropic.claude-instant").supports_tools);
+}
+
 #[test]
 fn error_classification_mentions_model_access() {
     let message = BedrockProvider::classify_error_message(

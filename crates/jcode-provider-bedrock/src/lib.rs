@@ -475,8 +475,48 @@ impl BedrockProvider {
             .context("Failed to build Bedrock image block")
     }
 
+    /// Converse requires every tool result for an assistant turn in the one
+    /// user message right after it, but jcode keeps each parallel tool call's
+    /// result as its own user message. Same-role neighbours are therefore
+    /// folded into one message, with tool results ahead of any text.
     #[cfg(feature = "aws-sdk")]
     fn to_bedrock_messages(messages: &[JMessage], allow_images: bool) -> Result<Vec<Message>> {
+        let converted = Self::to_bedrock_turns(messages, allow_images)?;
+        let mut folded: Vec<(ConversationRole, Vec<ContentBlock>)> = Vec::new();
+        for (role, content) in converted {
+            match folded.last_mut() {
+                Some((last_role, last_content)) if *last_role == role => {
+                    last_content.extend(content)
+                }
+                _ => folded.push((role, content)),
+            }
+        }
+        folded
+            .into_iter()
+            .map(|(role, content)| {
+                let content = if role == ConversationRole::User {
+                    let (mut results, rest): (Vec<_>, Vec<_>) = content
+                        .into_iter()
+                        .partition(|block| matches!(block, ContentBlock::ToolResult(_)));
+                    results.extend(rest);
+                    results
+                } else {
+                    content
+                };
+                Message::builder()
+                    .role(role)
+                    .set_content(Some(content))
+                    .build()
+                    .map_err(|err| anyhow::anyhow!(err))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "aws-sdk")]
+    fn to_bedrock_turns(
+        messages: &[JMessage],
+        allow_images: bool,
+    ) -> Result<Vec<(ConversationRole, Vec<ContentBlock>)>> {
         messages
             .iter()
             .filter_map(|msg| {
@@ -548,13 +588,7 @@ impl BedrockProvider {
                 if content.is_empty() {
                     return None;
                 }
-                Some(
-                    Message::builder()
-                        .role(role)
-                        .set_content(Some(content))
-                        .build()
-                        .map_err(|err| anyhow::anyhow!(err)),
-                )
+                Some(Ok((role, content)))
             })
             .collect()
     }
@@ -686,12 +720,44 @@ impl BedrockProvider {
     /// Manual-thinking models (Opus 4.5, Claude 3.7) and non-Claude models
     /// get `None`, so nothing is sent.
     fn effort_caps(model: &str) -> Option<jcode_provider_core::AnthropicReasoningCaps> {
+        let base = Self::claude_base(model);
+        let caps = jcode_provider_core::anthropic_reasoning_caps(&base);
+        (caps.output_effort && caps.adaptive_thinking).then_some(caps)
+    }
+
+    /// A Bedrock id as the shared Claude rules read it: region prefix,
+    /// `anthropic.` and the `:0` version suffix off (the Claude parsers
+    /// ignore the `-v1` segment themselves).
+    fn claude_base(model: &str) -> String {
         let id = Self::normalize_model_id(model).to_ascii_lowercase();
         let base = id.strip_prefix("anthropic.").unwrap_or(&id);
-        // Bedrock version suffix ("-v1:0"); the caps parser ignores "-v1" itself
-        let base = base.split(':').next().unwrap_or(base);
-        let caps = jcode_provider_core::anthropic_reasoning_caps(base);
-        (caps.output_effort && caps.adaptive_thinking).then_some(caps)
+        base.split(':').next().unwrap_or(base).to_string()
+    }
+
+    /// Any versioned Claude id without an entry of its own (Sonnet 5 and
+    /// 5.5, Haiku 4.5 and 5.5, Opus 5, Fable 5.x, and later releases):
+    /// tools and vision on, limits and reasoning from the shared Claude
+    /// rules, so a new Claude on Bedrock never needs a jcode release to call
+    /// tools.
+    fn claude_model_info(model: &str) -> Option<BedrockModelInfo> {
+        use jcode_provider_core::anthropic as claude;
+
+        let base = Self::claude_base(model);
+        if !claude::claude_id_has_parseable_version(&base) {
+            return None;
+        }
+        let caps = jcode_provider_core::anthropic_reasoning_caps(&base);
+        Some(BedrockModelInfo {
+            context_tokens: jcode_provider_core::anthropic_context_mode(&base)
+                .default_context_window(),
+            max_output_tokens: claude::anthropic_max_output_tokens(&base) as usize,
+            supports_tools: true,
+            supports_vision: true,
+            supports_reasoning: caps.adaptive_thinking
+                || caps.manual_thinking
+                || claude::anthropic_thinking_always_on(&base),
+            pricing: None,
+        })
     }
 
     /// Clamp a level to the model's ladder: `max` falls to `xhigh` or `high`,
@@ -914,6 +980,8 @@ impl BedrockProvider {
                 supports_reasoning: false,
                 pricing: Some((800_000, 4_000_000)),
             }
+        } else if let Some(info) = Self::claude_model_info(model) {
+            info
         } else if id.contains("amazon.nova-pro") {
             BedrockModelInfo {
                 context_tokens: 300_000,

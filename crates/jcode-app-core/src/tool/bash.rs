@@ -638,17 +638,9 @@ fn tool_scratch_dir(session_id: &str) -> Option<std::path::PathBuf> {
 /// Ids that could escape or alias the base fall back to the shared base.
 #[cfg(not(windows))]
 fn session_scratch_dir(base: &Path, session_id: &str) -> std::path::PathBuf {
-    let safe = !session_id.is_empty()
-        && session_id.len() <= 200
-        && session_id != "."
-        && session_id != ".."
-        && session_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-    if safe {
-        base.join(session_id)
-    } else {
-        base.to_path_buf()
+    match crate::storage::session_path_component(session_id) {
+        Some(component) => base.join(component),
+        None => base.to_path_buf(),
     }
 }
 

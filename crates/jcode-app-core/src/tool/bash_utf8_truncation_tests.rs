@@ -13,7 +13,7 @@ fn format_command_output_truncates_on_utf8_boundary() {
 #[cfg(windows)]
 #[tokio::test]
 async fn build_shell_command_uses_cmd_and_executes_command() {
-    let output = build_shell_command("echo hello-from-cmd")
+    let output = build_shell_command("echo hello-from-cmd", "session_cmd_test")
         .output()
         .await
         .expect("run cmd command");
@@ -44,7 +44,7 @@ async fn build_shell_command_uses_cmd_and_executes_command() {
     .expect("write cmd quoting probe");
 
     let quoted_command = format!("call \"{}\" \"text with spaces\"", probe_path.display());
-    let quoted_output = build_shell_command(&quoted_command)
+    let quoted_output = build_shell_command(&quoted_command, "session_cmd_test")
         .output()
         .await
         .expect("run cmd quoting probe");
@@ -64,14 +64,18 @@ async fn build_shell_command_uses_cmd_and_executes_command() {
 #[cfg(unix)]
 #[test]
 fn build_shell_command_uses_disk_backed_scratch_directory() {
-    // Keep JCODE_HOME stable until the final directory assertion. Running
+    // Keep the scratch base stable until the final directory assertion. Running
     // synchronously avoids holding the environment MutexGuard across await.
-    let _env_lock = crate::storage::lock_test_env();
-    let expected = super::tool_scratch_dir().expect("jcode scratch directory");
-    let output = build_shell_command("printf '%s\\n%s\\n' \"$TMPDIR\" \"$JCODE_SCRATCH_DIR\"")
-        .as_std_mut()
-        .output()
-        .expect("run bash command");
+    let env = super::scratch_tests::ScratchEnv::new();
+    let expected = super::tool_scratch_dir("session_disk_backed").expect("jcode scratch directory");
+    assert_eq!(expected, env.base().join("session_disk_backed"));
+    let output = build_shell_command(
+        "printf '%s\\n%s\\n' \"$TMPDIR\" \"$JCODE_SCRATCH_DIR\"",
+        "session_disk_backed",
+    )
+    .as_std_mut()
+    .output()
+    .expect("run bash command");
     assert!(output.status.success(), "bash command should succeed");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 scratch paths");
     let paths = stdout.lines().collect::<Vec<_>>();

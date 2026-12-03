@@ -616,9 +616,12 @@ fn spawn_detached_progress_follower(task_id: String, output_file: std::path::Pat
     });
 }
 
+/// Per-session scratch directory: `<base>/<session_id>`, where `<base>` is
+/// `JCODE_SCRATCH_DIR` from the server env or `~/.jcode/scratch`. Concurrent
+/// sessions on one server therefore never share temp files.
 #[cfg(not(windows))]
-fn tool_scratch_dir() -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("JCODE_SCRATCH_DIR")
+fn tool_scratch_dir(session_id: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("JCODE_SCRATCH_DIR")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -626,8 +629,19 @@ fn tool_scratch_dir() -> Option<std::path::PathBuf> {
                 .ok()
                 .map(|dir| dir.join("scratch"))
         })?;
+    let dir = session_scratch_dir(&base, session_id);
     crate::storage::ensure_dir(&dir).ok()?;
     Some(dir)
+}
+
+/// Join a session id onto the scratch base as a single plain path component.
+/// Ids that could escape or alias the base fall back to the shared base.
+#[cfg(not(windows))]
+fn session_scratch_dir(base: &Path, session_id: &str) -> std::path::PathBuf {
+    match crate::storage::session_path_component(session_id) {
+        Some(component) => base.join(component),
+        None => base.to_path_buf(),
+    }
 }
 
 /// Every bash command is non-interactive: stdin is /dev/null (callers that
@@ -664,8 +678,8 @@ fn configure_non_interactive(command: &mut TokioCommand) {
 }
 
 #[cfg(not(windows))]
-fn configure_tool_scratch(command: &mut TokioCommand) {
-    if let Some(dir) = tool_scratch_dir() {
+fn configure_tool_scratch(command: &mut TokioCommand, session_id: &str) {
+    if let Some(dir) = tool_scratch_dir(session_id) {
         command.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
     }
 }
@@ -695,7 +709,8 @@ impl Drop for ProcessGroupKillGuard {
     }
 }
 
-fn build_shell_command(cmd_str: &str) -> TokioCommand {
+#[cfg_attr(windows, allow(unused_variables))]
+fn build_shell_command(cmd_str: &str, session_id: &str) -> TokioCommand {
     #[cfg(windows)]
     {
         let mut cmd = TokioCommand::new("cmd.exe");
@@ -717,7 +732,7 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
     {
         let mut cmd = TokioCommand::new("bash");
         cmd.arg("-c").arg(cmd_str);
-        configure_tool_scratch(&mut cmd);
+        configure_tool_scratch(&mut cmd, session_id);
         configure_non_interactive(&mut cmd);
         cmd
     }
@@ -745,7 +760,7 @@ fn cloud_command_environment(
 }
 
 #[cfg(unix)]
-fn build_detached_shell_wrapper(command: &str) -> StdCommand {
+fn build_detached_shell_wrapper(command: &str, session_id: &str) -> StdCommand {
     let mut cmd = StdCommand::new("bash");
     cmd.arg("-lc")
         .arg(
@@ -754,7 +769,7 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
         .env("JCODE_RELOAD_DETACH_COMMAND", command)
         .envs(NON_INTERACTIVE_ENV.iter().copied())
         .env_remove("SSH_ASKPASS");
-    if let Some(dir) = tool_scratch_dir() {
+    if let Some(dir) = tool_scratch_dir(session_id) {
         cmd.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
     }
     cmd
@@ -780,6 +795,10 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 #[cfg(test)]
 #[path = "bash_utf8_truncation_tests.rs"]
 mod utf8_truncation_tests;
+
+#[cfg(all(test, not(windows)))]
+#[path = "bash_scratch_tests.rs"]
+mod scratch_tests;
 
 pub struct BashTool;
 
@@ -860,6 +879,7 @@ impl Tool for BashTool {
             &params.command,
             params.justification.as_deref(),
             ctx.working_dir.clone(),
+            &ctx.session_id,
         ) {
             return Err(anyhow::anyhow!(refusal));
         }
@@ -956,7 +976,7 @@ impl BashTool {
         let timeout_ms = params.timeout.unwrap_or(DEFAULT_TIMEOUT_MS).min(600000);
         let timeout_duration = Duration::from_millis(timeout_ms);
 
-        let mut command = build_shell_command(&params.command);
+        let mut command = build_shell_command(&params.command, &ctx.session_id);
         command.envs(cloud_command_environment(ctx.working_dir.as_deref())?);
         command.envs(crate::session_env::session_env(&ctx.session_id));
         command
@@ -1106,7 +1126,7 @@ impl BashTool {
         let info = manager.reserve_task_info();
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
 
-        let mut cmd = build_detached_shell_wrapper(&params.command);
+        let mut cmd = build_detached_shell_wrapper(&params.command, &ctx.session_id);
         cmd.envs(cloud_command_environment(ctx.working_dir.as_deref())?);
         cmd.envs(crate::session_env::session_env(&ctx.session_id));
         cmd.env("JCODE_SESSION_ID", &ctx.session_id);
@@ -1267,7 +1287,7 @@ impl BashTool {
 				move |output_path| async move {
                     #[cfg(all(test, not(windows)))]
                     tests::wait_for_session_env_launch_gate(&session_id_env).await;
-					let mut cmd = build_shell_command(&command);
+					let mut cmd = build_shell_command(&command, &session_id_env);
 					cmd.envs(cloud_environment);
 					cmd.envs(session_environment);
 					cmd.env("JCODE_SESSION_ID", &session_id_env);

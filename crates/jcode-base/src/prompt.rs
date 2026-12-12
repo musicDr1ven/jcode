@@ -416,7 +416,7 @@ pub fn build_system_prompt_full_with_capabilities(
     info.global_agents_md_chars = md_info.global_agents_md_chars;
 
     // Add optional prompt overlays from ~/.jcode/ and ./.jcode/
-    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
+    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir, None);
     if let Some(content) = overlay_content {
         info.prompt_overlay_chars = overlay_chars;
         parts.push(content);
@@ -488,6 +488,7 @@ pub fn build_system_prompt_split_with_capabilities(
         working_dir,
         capabilities,
         agents_md,
+        None,
     )
 }
 
@@ -496,6 +497,8 @@ pub fn build_system_prompt_split_with_capabilities(
 /// Long-lived agents use this to keep their provider-cache prefix stable when a
 /// tool edits AGENTS.md during the session. New sessions still capture the
 /// latest instructions.
+///
+/// `session_id` selects a per-session project prompt overlay when one exists.
 pub fn build_system_prompt_split_with_agents_md(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
@@ -503,6 +506,7 @@ pub fn build_system_prompt_split_with_agents_md(
     memory_prompt: Option<&str>,
     working_dir: Option<&Path>,
     agents_md: (Option<String>, ContextInfo),
+    session_id: Option<&str>,
 ) -> (SplitSystemPrompt, ContextInfo) {
     build_system_prompt_split_with_capabilities_and_agents_md(
         skill_prompt,
@@ -512,9 +516,11 @@ pub fn build_system_prompt_split_with_agents_md(
         working_dir,
         PromptCapabilities::current(),
         agents_md,
+        session_id,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_system_prompt_split_with_capabilities_and_agents_md(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
@@ -523,6 +529,7 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     working_dir: Option<&Path>,
     capabilities: PromptCapabilities,
     agents_md: (Option<String>, ContextInfo),
+    session_id: Option<&str>,
 ) -> (SplitSystemPrompt, ContextInfo) {
     let mut static_parts = base_system_prompt_parts(capabilities, working_dir);
     let mut dynamic_parts = Vec::new();
@@ -553,8 +560,10 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     info.has_global_agents_md = md_info.has_global_agents_md;
     info.global_agents_md_chars = md_info.global_agents_md_chars;
 
-    // Add optional prompt overlays from ~/.jcode/ and ./.jcode/
-    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
+    // Add optional prompt overlays from ~/.jcode/ and ./.jcode/ (per-session
+    // ./.jcode/sessions/<id>/ wins over the shared project overlay).
+    let (overlay_content, overlay_chars) =
+        load_prompt_overlay_files_from_dir(working_dir, session_id);
     if let Some(content) = overlay_content {
         info.prompt_overlay_chars = overlay_chars;
         static_parts.push(content);
@@ -973,8 +982,29 @@ pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<Stri
     load_agents_md_files_from_dirs(project_dir, global_agents_md.as_deref())
 }
 
+/// The project overlay for a session: `.jcode/sessions/<id>/prompt-overlay.md`
+/// when that file exists, else the shared `.jcode/prompt-overlay.md`. Many
+/// sessions share one working directory, so the per-session file keeps one
+/// session's overlay out of another's prompt.
+fn project_prompt_overlay_path(project_dir: &Path, session_id: Option<&str>) -> PathBuf {
+    let jcode = project_dir.join(".jcode");
+    if let Some(component) = session_id.and_then(crate::storage::session_path_component) {
+        let per_session = jcode
+            .join("sessions")
+            .join(component)
+            .join("prompt-overlay.md");
+        if per_session.is_file() {
+            return per_session;
+        }
+    }
+    jcode.join("prompt-overlay.md")
+}
+
 /// Load optional prompt overlay markdown from ~/.jcode/ and ./.jcode/
-fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
+fn load_prompt_overlay_files_from_dir(
+    working_dir: Option<&Path>,
+    session_id: Option<&str>,
+) -> (Option<String>, usize) {
     let mut contents = vec![];
     let mut total_chars = 0usize;
 
@@ -991,7 +1021,7 @@ fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<Str
     };
 
     let project_dir = working_dir.unwrap_or(Path::new("."));
-    let project_overlay = project_dir.join(".jcode").join("prompt-overlay.md");
+    let project_overlay = project_prompt_overlay_path(project_dir, session_id);
     if let Some((content, size)) = load_file(
         &project_overlay,
         "Project Prompt Overlay (.jcode/prompt-overlay.md)",

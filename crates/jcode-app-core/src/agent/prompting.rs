@@ -163,6 +163,7 @@ impl Agent {
             memory_prompt,
             working_dir.as_deref(),
             self.agents_md_snapshot.clone(),
+            Some(&self.session.id),
         );
 
         split

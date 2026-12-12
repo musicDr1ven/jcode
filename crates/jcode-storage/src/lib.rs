@@ -463,6 +463,22 @@ pub fn validate_external_auth_file(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// A session id as a single plain path component, or `None` when it could
+/// escape or alias its parent (`/`, `..`, empty, odd bytes, overlong).
+///
+/// Used for per-session directories (bash scratch, prompt overlays) so callers
+/// can fall back to the shared location instead.
+pub fn session_path_component(session_id: &str) -> Option<&str> {
+    let safe = !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id != "."
+        && session_id != ".."
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    safe.then_some(session_id)
+}
+
 pub fn ensure_dir(path: &Path) -> Result<()> {
     if !path.exists() {
         std::fs::create_dir_all(path)?;
@@ -818,5 +834,41 @@ mod env_file_tests {
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_path_component_tests {
+    use super::session_path_component;
+
+    #[test]
+    fn plain_session_ids_are_accepted() {
+        for id in [
+            "session_worker1_1783199147688_8fa34a84b95fe291",
+            "a",
+            "s-1.2",
+        ] {
+            assert_eq!(session_path_component(id), Some(id));
+        }
+    }
+
+    #[test]
+    fn ids_that_could_escape_or_alias_are_rejected() {
+        let too_long = "x".repeat(201);
+        for id in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "/etc",
+            "a\\b",
+            "a\0b",
+            "a b",
+            "~",
+            too_long.as_str(),
+        ] {
+            assert_eq!(session_path_component(id), None, "{id:?}");
+        }
     }
 }

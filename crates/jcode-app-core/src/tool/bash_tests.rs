@@ -136,8 +136,10 @@ fn cargo_wrapper_path_is_shell_quoted() {
 
 #[tokio::test]
 async fn background_command_stdin_is_null() {
-    let mut command =
-        build_shell_command("if IFS= read -r _; then printf inherited; else printf eof; fi");
+    let mut command = build_shell_command(
+        "if IFS= read -r _; then printf inherited; else printf eof; fi",
+        "session_stdin_test",
+    );
 
     // Start with a readable pipe so this test does not depend on, or modify, the
     // test runner's process-wide stdin. Background configuration must replace it.
@@ -924,7 +926,7 @@ async fn test_background_command_without_timeout_keeps_running_past_default_fore
 async fn process_group_kill_guard_terminates_descendants() {
     // build_shell_command runs the child in its own session (setsid), which
     // also makes it a process group leader.
-    let mut cmd = build_shell_command("sleep 60 & echo $!; wait");
+    let mut cmd = build_shell_command("sleep 60 & echo $!; wait", "session_group_test");
     cmd.kill_on_drop(true).stdout(Stdio::piped());
 
     let mut child = cmd.spawn().expect("spawn process group probe");

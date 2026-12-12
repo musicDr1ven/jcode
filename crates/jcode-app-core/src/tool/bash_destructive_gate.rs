@@ -14,13 +14,9 @@ pub(super) fn destructive_command_refusal(
     command: &str,
     justification: Option<&str>,
     working_dir: Option<std::path::PathBuf>,
+    session_id: &str,
 ) -> Option<String> {
-    let mut risk_ctx = jcode_command_risk::RiskContext::from_env(working_dir);
-    // Assess the same scratch path that the child shell actually receives.
-    #[cfg(not(windows))]
-    {
-        risk_ctx.scratch_dir = super::tool_scratch_dir();
-    }
+    let risk_ctx = risk_context(working_dir, session_id);
     let assessment = jcode_command_risk::assess(command, &risk_ctx);
     if assessment.level.runs_immediately() {
         return None;
@@ -42,6 +38,23 @@ pub(super) fn destructive_command_refusal(
             Some(prompt)
         }
     }
+}
+
+/// Risk context for one command. `scratch_dir` is the per-session scratch path
+/// that this session's child shell actually receives, so another session's
+/// scratch is never treated as this command's own.
+#[cfg_attr(windows, allow(unused_variables))]
+fn risk_context(
+    working_dir: Option<std::path::PathBuf>,
+    session_id: &str,
+) -> jcode_command_risk::RiskContext {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut risk_ctx = jcode_command_risk::RiskContext::from_env(working_dir);
+    #[cfg(not(windows))]
+    {
+        risk_ctx.scratch_dir = super::tool_scratch_dir(session_id);
+    }
+    risk_ctx
 }
 
 /// The `bash` tool's JSON schema, including the `justification` field the
@@ -94,10 +107,46 @@ pub(super) fn bash_parameters_schema() -> serde_json::Value {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use super::destructive_command_refusal;
+    use super::{destructive_command_refusal, risk_context};
+    use crate::tool::bash::scratch_tests::ScratchEnv;
+
+    #[test]
+    fn gate_scratch_is_the_commands_own_session_directory() {
+        let env = ScratchEnv::new();
+        let own = env.base().join("session_alpha");
+        let other = env.base().join("session_beta");
+        let ctx = risk_context(None, "session_alpha");
+        assert_eq!(ctx.scratch_dir.as_deref(), Some(own.as_path()));
+
+        // A delete inside this session's scratch resolves there and runs.
+        let command = "rm -rf \"$JCODE_SCRATCH_DIR/build\"";
+        assert!(destructive_command_refusal(command, None, None, "session_alpha").is_none());
+        let assessment = jcode_command_risk::assess(command, &ctx);
+        assert!(assessment.level.runs_immediately(), "{assessment:?}");
+        for target in assessment
+            .findings
+            .iter()
+            .filter_map(|f| f.target.as_deref())
+        {
+            assert!(!target.contains("session_beta"), "{target}");
+        }
+
+        // Another session's scratch is never this command's scratch.
+        let other_ctx = risk_context(None, "session_beta");
+        assert_eq!(other_ctx.scratch_dir.as_deref(), Some(other.as_path()));
+        assert!(!own.starts_with(&other) && !other.starts_with(&own));
+    }
+
+    #[test]
+    fn gate_scratch_for_unsafe_session_id_stays_at_the_base() {
+        let env = ScratchEnv::new();
+        let ctx = risk_context(None, "../escape");
+        assert_eq!(ctx.scratch_dir.as_deref(), Some(env.base()));
+    }
 
     #[test]
     fn scratch_log_and_backup_commands_do_not_require_justification() {
+        let _env = ScratchEnv::new();
         let cwd = std::env::current_dir().ok();
         for command in [
             "cargo test --lib > \"$JCODE_SCRATCH_DIR/tests.log\" 2>&1",
@@ -108,7 +157,8 @@ mod tests {
             "find /etc -type f -exec sed -n '1,10p' {} \\;",
         ] {
             assert!(
-                destructive_command_refusal(command, None, cwd.clone()).is_none(),
+                destructive_command_refusal(command, None, cwd.clone(), "session_gate_test")
+                    .is_none(),
                 "{command}"
             );
         }
@@ -116,6 +166,7 @@ mod tests {
 
     #[test]
     fn protected_writes_and_unknown_variables_remain_blocked() {
+        let _env = ScratchEnv::new();
         for command in [
             "rm -rf /etc",
             "echo bad > /etc/passwd",
@@ -123,7 +174,13 @@ mod tests {
             "echo test > \"$UNKNOWN/tests.log\"",
         ] {
             assert!(
-                destructive_command_refusal(command, None, std::env::current_dir().ok()).is_some(),
+                destructive_command_refusal(
+                    command,
+                    None,
+                    std::env::current_dir().ok(),
+                    "session_gate_test"
+                )
+                .is_some(),
                 "{command}"
             );
         }

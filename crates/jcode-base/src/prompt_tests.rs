@@ -211,6 +211,7 @@ fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
         None,
         Some(project_dir.path()),
         snapshot.clone(),
+        None,
     );
     std::fs::write(&agents_md, "instructions written during the session").unwrap();
     let (after, _) = build_system_prompt_split_with_agents_md(
@@ -220,6 +221,7 @@ fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
         None,
         Some(project_dir.path()),
         snapshot,
+        None,
     );
 
     assert_eq!(before.static_part, after.static_part);
@@ -240,6 +242,7 @@ fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
         None,
         Some(project_dir.path()),
         fresh_snapshot,
+        None,
     );
     assert!(
         next_session
@@ -364,7 +367,7 @@ fn test_prompt_overlay_files_are_loaded_from_project_and_global_jcode_dirs() {
     )
     .unwrap();
 
-    let direct = load_prompt_overlay_files_from_dir(Some(project_dir.path()));
+    let direct = load_prompt_overlay_files_from_dir(Some(project_dir.path()), None);
 
     assert!(direct.0.is_some(), "expected prompt overlay content");
     let direct_content = direct.0.unwrap();
@@ -819,7 +822,7 @@ fn prompt_guidance_symlink_aliases_are_loaded_once() {
             std::os::unix::fs::symlink(&global, project.path().join(".jcode").join(name)).unwrap();
         }
         for (content, size) in [
-            load_prompt_overlay_files_from_dir(Some(project.path())),
+            load_prompt_overlay_files_from_dir(Some(project.path()), None),
             load_preferred_tools_files_from_dir(Some(project.path())),
         ] {
             let content = content.unwrap();
@@ -842,7 +845,7 @@ fn prompt_guidance_distinct_files_with_identical_contents_are_both_loaded() {
             }
         }
         for (content, size) in [
-            load_prompt_overlay_files_from_dir(Some(project.path())),
+            load_prompt_overlay_files_from_dir(Some(project.path()), None),
             load_preferred_tools_files_from_dir(Some(project.path())),
         ] {
             let content = content.unwrap();
@@ -868,7 +871,7 @@ fn prompt_guidance_missing_or_unreadable_project_keeps_global_content() {
                 }
             }
             for (content, size) in [
-                load_prompt_overlay_files_from_dir(Some(project.path())),
+                load_prompt_overlay_files_from_dir(Some(project.path()), None),
                 load_preferred_tools_files_from_dir(Some(project.path())),
             ] {
                 let content = content.unwrap();
@@ -877,6 +880,100 @@ fn prompt_guidance_missing_or_unreadable_project_keeps_global_content() {
                 assert!(!content.contains("# Project"));
                 assert_eq!(size, "global only".len());
             }
+        }
+    });
+}
+
+/// Project with a shared overlay plus per-session overlays for `ids`.
+fn project_with_session_overlays(ids: &[&str]) -> tempfile::TempDir {
+    let project = tempfile::TempDir::new().unwrap();
+    let jcode = project.path().join(".jcode");
+    std::fs::create_dir(&jcode).unwrap();
+    std::fs::write(jcode.join("prompt-overlay.md"), "shared overlay").unwrap();
+    for id in ids {
+        let dir = jcode.join("sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prompt-overlay.md"), format!("overlay for {id}")).unwrap();
+    }
+    project
+}
+
+#[test]
+fn per_session_prompt_overlay_wins_when_present() {
+    with_prompt_guidance_home(|_home| {
+        let project = project_with_session_overlays(&["session_alpha"]);
+        let (content, size) =
+            load_prompt_overlay_files_from_dir(Some(project.path()), Some("session_alpha"));
+        let content = content.unwrap();
+        assert!(content.starts_with("# Project Prompt Overlay (.jcode/prompt-overlay.md)"));
+        assert!(content.contains("overlay for session_alpha"));
+        assert!(!content.contains("shared overlay"));
+        assert!(
+            !content.contains("sessions/"),
+            "label must not leak the path"
+        );
+        assert_eq!(size, "overlay for session_alpha".len());
+
+        let (split, info) = build_system_prompt_split_with_agents_md(
+            None,
+            &[],
+            false,
+            None,
+            Some(project.path()),
+            (None, ContextInfo::default()),
+            Some("session_alpha"),
+        );
+        assert!(split.static_part.contains("overlay for session_alpha"));
+        assert!(!split.static_part.contains("shared overlay"));
+        assert_eq!(info.prompt_overlay_chars, size);
+    });
+}
+
+#[test]
+fn per_session_prompt_overlay_falls_back_to_shared_when_absent() {
+    with_prompt_guidance_home(|_home| {
+        let project = project_with_session_overlays(&["session_alpha"]);
+        for session_id in [Some("session_without_overlay"), None] {
+            let content = load_prompt_overlay_files_from_dir(Some(project.path()), session_id)
+                .0
+                .unwrap();
+            assert!(content.contains("shared overlay"), "{session_id:?}");
+            assert!(!content.contains("overlay for"), "{session_id:?}");
+        }
+    });
+}
+
+#[test]
+fn concurrent_sessions_read_their_own_prompt_overlays() {
+    with_prompt_guidance_home(|_home| {
+        let project = project_with_session_overlays(&["session_alpha", "session_beta"]);
+        for (own, other) in [
+            ("session_alpha", "session_beta"),
+            ("session_beta", "session_alpha"),
+        ] {
+            let content = load_prompt_overlay_files_from_dir(Some(project.path()), Some(own))
+                .0
+                .unwrap();
+            assert!(content.contains(&format!("overlay for {own}")));
+            assert!(!content.contains(&format!("overlay for {other}")));
+        }
+    });
+}
+
+#[test]
+fn bad_session_id_cannot_escape_to_another_overlay() {
+    with_prompt_guidance_home(|_home| {
+        let project = project_with_session_overlays(&[]);
+        // `.jcode/sessions/../escaped/prompt-overlay.md` would land here.
+        let escaped = project.path().join(".jcode").join("escaped");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("prompt-overlay.md"), "escaped overlay").unwrap();
+        for bad in ["../escaped", "..", "a/../../escaped", "", "/etc"] {
+            let content = load_prompt_overlay_files_from_dir(Some(project.path()), Some(bad))
+                .0
+                .unwrap();
+            assert!(content.contains("shared overlay"), "{bad:?}");
+            assert!(!content.contains("escaped overlay"), "{bad:?}");
         }
     });
 }

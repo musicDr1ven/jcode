@@ -1776,6 +1776,59 @@ fn test_deepseek_direct_profile_supports_reasoning_effort_via_multi_provider() {
 }
 
 #[test]
+fn reasoning_effort_reaches_the_active_bedrock_provider() {
+    with_clean_provider_test_env(|| {
+        let bedrock = Arc::new(new_bedrock_provider());
+        bedrock
+            .set_model("us.anthropic.claude-sonnet-5-5")
+            .expect("bedrock accepts a Claude inference profile");
+        let provider = MultiProvider {
+            anthropic: RwLock::new(None),
+            openai: RwLock::new(None),
+            copilot_api: RwLock::new(None),
+            antigravity: RwLock::new(None),
+            gemini: RwLock::new(None),
+            cursor: RwLock::new(None),
+            bedrock: RwLock::new(Some(Arc::clone(&bedrock))),
+            openrouter: RwLock::new(None),
+            openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
+            active_openai_compatible_profile: RwLock::new(None),
+            session_id: RwLock::new(None),
+            active: RwLock::new(ActiveProvider::Bedrock),
+            startup_notices: RwLock::new(Vec::new()),
+            initial_provider: Some(ActiveProvider::Bedrock),
+            catalog_scope: next_catalog_scope(),
+            routes_memo: std::sync::Mutex::new(None),
+            post_auth_refreshes_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        assert_eq!(
+            provider.available_efforts(),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(provider.reasoning_effort(), None);
+
+        provider
+            .set_reasoning_effort("low")
+            .expect("a session can set effort on a Bedrock Claude model");
+        // The runtime that builds the request holds the level, not only the
+        // orchestrator in front of it.
+        assert_eq!(bedrock.reasoning_effort().as_deref(), Some("low"));
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+
+        provider
+            .set_reasoning_effort("default")
+            .expect("default clears the level");
+        assert_eq!(provider.reasoning_effort(), None);
+
+        // A model without effort offers no levels and rejects one.
+        bedrock.set_model("amazon.nova-pro-v1:0").unwrap();
+        assert!(provider.available_efforts().is_empty());
+        assert!(provider.set_reasoning_effort("low").is_err());
+    });
+}
+
+#[test]
 fn test_explicit_copilot_prefix_treats_claude_like_model_as_provider_local() {
     with_clean_provider_test_env(|| {
         let copilot = test_copilot_runtime();

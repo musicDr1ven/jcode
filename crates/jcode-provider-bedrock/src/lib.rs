@@ -1496,6 +1496,20 @@ impl Provider for BedrockProvider {
         Ok(())
     }
 
+    fn available_efforts(&self) -> Vec<&'static str> {
+        let Some(caps) = Self::effort_caps(&self.model()) else {
+            return vec![];
+        };
+        let mut efforts = vec!["low", "medium", "high"];
+        if caps.xhigh_effort {
+            efforts.push("xhigh");
+        }
+        if caps.max_effort {
+            efforts.push("max");
+        }
+        efforts
+    }
+
     fn supports_image_input(&self) -> bool {
         Self::model_info(&self.model()).supports_vision
     }
